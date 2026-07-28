@@ -24,9 +24,15 @@ public:
 private:
     Ui::DialogManageGroups *ui;
 
+    // The AddGroupToListIfExist macro needs `ui` and lambda capture rules make it awkward
+    // inside the import completion callback, hence a tiny member wrapper.
+    void addGroupRow(int gid);
+
 private slots:
 
     void on_add_clicked();
 
     void on_update_all_clicked();
+
+    void on_import_bundle_clicked();
 };

@@ -216,6 +216,12 @@ private:
     // readings between concurrent tests; it is only armed when the batch is serial.
     std::atomic<int> speedtestFanout = 1;
     //
+    // Network reachability watch. Armed unconditionally, independent of autopilot: the OS
+    // telling us the link died is the only cheap way to stop presenting measurements taken
+    // before an outage as if they were current.
+    std::atomic<bool> networkOffline = false;          // OS reports no route to the internet
+    std::atomic<qint64> reachabilityRetestMs = 0;      // throttles the reconnect latency re-test
+    //
     // Autopilot state (see mainwindow_autopilot.cpp)
     QTimer *autopilotWatchdog = nullptr;
     QTimer *autopilotAppUpdate = nullptr;
@@ -388,7 +394,9 @@ private:
 
     bool verify_core_pid(QLocalSocket *socket);
 
-    void urltest_current_group(const QList<int>& profileIDs);
+    // silentIfBusy: skip quietly instead of popping a warning when a test is already running,
+    // so background callers (the reconnect re-measure) cannot throw modal dialogs at the user.
+    void urltest_current_group(const QList<int>& profileIDs, bool silentIfBusy = false);
 
     void iptest_current_group(const QList<int>& profileIDs);
 
@@ -464,6 +472,13 @@ private:
     void autopilot_bootstrap();
     void autopilot_tick();
     void autopilot_arm_timers();
+    // Subscribes to OS reachability changes. Called once from the constructor regardless of
+    // autopilot, because a stale latency reading is misleading in manual mode too. The
+    // autopilot-specific reactions inside stay gated on autopilot_enabled.
+    void arm_network_watch();
+    // Silently re-measures latency for the group in view, throttled so a flapping link cannot
+    // queue a test per transition. Returns false when it was throttled or had nothing to test.
+    bool retest_group_latency(const QString& reason);
     // Verifies the live tunnel the way a browser would: through the local mixed inbound.
     // Falls back to the core's own test RPC when the inbound is unavailable.
     bool autopilot_tunnel_ok(const std::shared_ptr<Configs::Profile>& ent, QString& error, int& latency);

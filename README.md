@@ -16,6 +16,30 @@ Apple platforms have a very strict security policy and since Throne does not hav
 ### RPM repository
 [Throne RPM repository](https://parhelia512.github.io/) for Fedora/RHEL and openSUSE/SLE.
 
+## Changelog
+
+### 0.1.12 (2026-07-28)
+
+**Offline subscription transfer (group export/import)**
+- *Export group to file…* (group edit dialog): writes the group's settings and every profile to a single `.throne-group.json` bundle - profiles as lossless `json://` links, plus the auto-switch selection.
+- *Import group from file…* (Manage groups): applies a bundle from another machine. The target group is matched by subscription URL, then by name, and created when neither matches; re-importing updates the same group instead of piling up copies. The import reuses the regular subscription-update path, so the existing safety guards (no wipe on an empty/garbage payload, refusal of a suspicious shrink) apply.
+- Measurements (latency/speeds) are deliberately not transferred - they describe the exporting machine's network. *Last update* after an import keeps the exporter's timestamp, i.e. when the data was really fetched.
+- Intended workflow: update the subscription on a PC with working internet, export, carry the file over, import on the PC whose network cannot reach the subscription server.
+
+**Network awareness**
+- The OS reachability watch now runs regardless of Autopilot (it used to exist only in Autopilot mode) and also reacts to the link going *down*, not just coming back.
+- When the network comes back, the current group's latency is re-measured automatically (latency only - no bandwidth test on a link that just recovered; throttled to once a minute so a flapping link cannot queue tests).
+- The periodic group speed test no longer runs while the machine is offline. Previously it would overwrite the whole group with `-1`/"N/A", destroying the speed ranking until the next hourly test.
+- A profile that just failed its health check now shows "not tested" instead of keeping its stale latency reading.
+
+**Fixes**
+- Fixed a build error in the concurrent speed test path (a local variable named `slots` collided with the Qt keyword macro).
+- Fixed a build error in the Go core (`debug` variable shadowing the `runtime/debug` import).
+
+### 0.1.11
+
+- Autopilot: unattended always-connected mode - system-proxy enforcement, subscription refresh, bootstrap connect, health-check watchdog with backoff, silent self-update.
+
 ## Supported protocols
 
 - SOCKS

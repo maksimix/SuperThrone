@@ -151,6 +151,16 @@
         </property>
        </widget>
       </item>
+      <item>
+       <widget class="QPushButton" name="export_bundle">
+        <property name="toolTip">
+         <string>Writes the group settings and every profile to one file, so an update fetched on a machine with working internet can be carried to one without.</string>
+        </property>
+        <property name="text">
+         <string>Export group to file...</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -177,6 +187,7 @@
   <tabstop>skip_auto_update</tabstop>
   <tabstop>copy_links</tabstop>
   <tabstop>copy_links_nkr</tabstop>
+  <tabstop>export_bundle</tabstop>
  </tabstops>
  <resources/>
  <connections>

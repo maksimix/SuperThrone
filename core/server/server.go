@@ -32,7 +32,9 @@ var boxInstance *boxbox.Box
 var extraProcess *process.Process
 var needUnsetDNS bool
 var instanceCancel context.CancelFunc
-var debug bool
+// Not named "debug": that would collide with the runtime/debug import in dispatch.go,
+// since a package-level identifier may not shadow a file-level import name.
+var debugMode bool
 
 // Xray core
 var xrayInstance *core.Instance
@@ -57,7 +59,7 @@ func (s *server) Start(ctx context.Context, in *gen.LoadConfigReq) (out *gen.Err
 		}
 	}()
 
-	if debug {
+	if debugMode {
 		log.Println("Start:", *in.CoreConfig)
 	}
 

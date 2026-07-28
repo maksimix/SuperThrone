@@ -24,7 +24,7 @@ func RunCore() {
 	if socketName == "" {
 		log.Fatal("THRONE_CORE_SOCKET not set")
 	}
-	debug = os.Getenv("THRONE_CORE_DEBUG") == "1"
+	debugMode = os.Getenv("THRONE_CORE_DEBUG") == "1"
 
 	parentcheck.CheckParentProcess()
 

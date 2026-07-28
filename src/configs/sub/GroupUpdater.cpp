@@ -1049,7 +1049,159 @@ namespace Subscription {
         });
     }
 
-    void GroupUpdater::Update(const QString &_str, int _sub_gid, bool _not_sub_as_url) {
+    QByteArray ExportGroupBundle(int gid, QString *error) {
+        auto setError = [error](const QString &msg) {
+            if (error != nullptr) *error = msg;
+            return QByteArray{};
+        };
+
+        auto group = Configs::dataManager->groupsRepo->GetGroup(gid);
+        if (group == nullptr) return setError(QObject::tr("Group not found."));
+
+        const auto profileIDs = group->Profiles();
+        auto profiles = Configs::dataManager->profilesRepo->GetProfileBatch(profileIDs);
+
+        QJsonArray links;
+        QJsonArray autoSwitchLinks;
+        for (const auto &profile : profiles) {
+            if (profile == nullptr || profile->outbound == nullptr) continue;
+            const auto link = profile->outbound->ExportJsonLink();
+            if (link.isEmpty()) continue;
+            links.append(link);
+            // Carried as links, not ids: profile ids are assigned per machine and would point at
+            // unrelated servers - or nothing - on the importing side.
+            if (group->IsAutoSwitchProfile(profile->id)) autoSwitchLinks.append(link);
+        }
+        if (links.isEmpty()) return setError(QObject::tr("The group has no exportable profile."));
+
+        QJsonObject groupJson;
+        groupJson["name"] = group->name;
+        groupJson["url"] = group->url;
+        groupJson["skip_auto_update"] = group->skip_auto_update;
+        groupJson["auto_clear_unavailable"] = group->auto_clear_unavailable;
+        groupJson["sort_method"] = static_cast<int>(group->sort_method);
+        groupJson["sort_descending"] = group->sort_descending;
+        // When the exporting machine actually fetched this data, and the provider's quota/expiry
+        // line that came with it. Both describe the subscription, not the machine, so they are
+        // the honest thing to show on the importing side.
+        groupJson["sub_last_update"] = static_cast<qint64>(group->sub_last_update);
+        groupJson["info"] = group->info;
+
+        QJsonObject root;
+        root["throne_group_bundle"] = kGroupBundleVersion;
+        root["exported_at"] = QDateTime::currentMSecsSinceEpoch() / 1000;
+        root["app_version"] = QString(NKR_VERSION);
+        root["group"] = groupJson;
+        root["profiles"] = links;
+        root["auto_switch"] = autoSwitchLinks;
+
+        if (error != nullptr) error->clear();
+        return QJsonDocument(root).toJson(QJsonDocument::Indented);
+    }
+
+    int ImportGroupBundle(const QByteArray &bundle, QString *error) {
+        auto setError = [error](const QString &msg) {
+            if (error != nullptr) *error = msg;
+            return -1;
+        };
+
+        QJsonParseError parseError{};
+        const auto doc = QJsonDocument::fromJson(bundle, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+            return setError(QObject::tr("Not a valid group bundle: %1").arg(parseError.errorString()));
+        }
+        const auto root = doc.object();
+        const int version = root["throne_group_bundle"].toInt();
+        if (version <= 0) return setError(QObject::tr("Not a group bundle file."));
+        if (version > kGroupBundleVersion) {
+            return setError(QObject::tr("This bundle was written by a newer version (format %1).").arg(version));
+        }
+
+        const auto links = root["profiles"].toArray();
+        if (links.isEmpty()) return setError(QObject::tr("The bundle contains no profile."));
+
+        const auto groupJson = root["group"].toObject();
+        const auto wantedName = groupJson["name"].toString().trimmed();
+        const auto wantedUrl = groupJson["url"].toString().trimmed();
+
+        // A subscription is identified by its url; the name is only a fallback for groups that
+        // were assembled by hand. Matching on either keeps a repeated import updating the same
+        // group instead of piling up copies of it.
+        std::shared_ptr<Configs::Group> target;
+        for (int id : Configs::dataManager->groupsRepo->GetAllGroupIds()) {
+            auto candidate = Configs::dataManager->groupsRepo->GetGroup(id);
+            if (candidate == nullptr || candidate->archive) continue;
+            if (!wantedUrl.isEmpty() && candidate->url.trimmed() == wantedUrl) { target = candidate; break; }
+            if (target == nullptr && !wantedName.isEmpty() && candidate->name == wantedName) target = candidate;
+        }
+
+        const bool created = target == nullptr;
+        if (created) {
+            target = Configs::GroupsRepo::NewGroup();
+            target->name = wantedName.isEmpty() ? QObject::tr("Imported group") : wantedName;
+            target->url = wantedUrl;
+            if (!Configs::dataManager->groupsRepo->AddGroup(target)) {
+                return setError(QObject::tr("Could not create the target group."));
+            }
+        }
+
+        target->skip_auto_update = groupJson["skip_auto_update"].toBool(target->skip_auto_update);
+        target->auto_clear_unavailable = groupJson["auto_clear_unavailable"].toBool(target->auto_clear_unavailable);
+        target->sort_method = static_cast<GroupSortMethod::GroupSortMethod>(
+            groupJson["sort_method"].toInt(static_cast<int>(target->sort_method)));
+        target->sort_descending = groupJson["sort_descending"].toBool(target->sort_descending);
+        Configs::dataManager->groupsRepo->Save(target);
+
+        QStringList payload;
+        payload.reserve(links.size());
+        for (const auto &link : links) payload << link.toString();
+
+        // Reuse the subscription path: same diff, same "kept/added/removed" accounting, and the
+        // same guards that refuse to wipe a working list from a truncated payload.
+        groupUpdater->Update(payload.join('\n'), target->id, false, true);
+
+        // Update() stamps sub_last_update with *now*, which is when this import ran - but the
+        // data is only as fresh as the machine that fetched it. Restore the exporter's stamp so
+        // "Last update" in the group list keeps meaning what it says.
+        const qint64 exportedStamp = groupJson["sub_last_update"].toVariant().toLongLong();
+        if (exportedStamp > 0) {
+            if (auto stamped = Configs::dataManager->groupsRepo->GetGroup(target->id)) {
+                stamped->sub_last_update = exportedStamp;
+                if (groupJson.contains("info")) stamped->info = groupJson["info"].toString();
+                Configs::dataManager->groupsRepo->Save(stamped);
+            }
+        }
+
+        // Re-apply the auto-switch selection by link. Done after the profiles exist, and only
+        // for links present in this bundle, so a server the user deselected here is not silently
+        // re-enabled by an unrelated import.
+        const auto autoSwitch = root["auto_switch"].toArray();
+        if (!autoSwitch.isEmpty()) {
+            QSet<QString> wanted;
+            for (const auto &link : autoSwitch) wanted.insert(link.toString());
+
+            auto refreshed = Configs::dataManager->groupsRepo->GetGroup(target->id);
+            if (refreshed != nullptr) {
+                auto profiles = Configs::dataManager->profilesRepo->GetProfileBatch(refreshed->Profiles());
+                for (const auto &profile : profiles) {
+                    if (profile == nullptr || profile->outbound == nullptr) continue;
+                    if (wanted.contains(profile->outbound->ExportJsonLink())) {
+                        refreshed->SetAutoSwitchProfile(profile->id, true);
+                    }
+                }
+                Configs::dataManager->groupsRepo->Save(refreshed);
+            }
+        }
+
+        if (error != nullptr) error->clear();
+        MW_show_log(">>>>>>>> " + QObject::tr("Imported %1 profile(s) into group \"%2\"%3.")
+                        .arg(links.size()).arg(target->name,
+                             created ? QObject::tr(" (created)") : QObject::tr(" (updated)")));
+        return target->id;
+    }
+
+    void GroupUpdater::Update(const QString &_str, int _sub_gid, bool _not_sub_as_url,
+                              bool _content_is_payload) {
         // 创建 rawUpdater
         Configs::dataManager->settingsRepo->imported_count = 0;
         auto rawUpdater = std::make_unique<RawUpdater>();
@@ -1057,7 +1209,9 @@ namespace Subscription {
 
         // 准备
         QString sub_user_info;
-        bool asURL = _sub_gid >= 0 || _not_sub_as_url; // 把 _str 当作 url 处理（下载内容）
+        // A payload caller supplies the content itself; without this a gid would send us off to
+        // download the group's subscription url, which is exactly what an offline import cannot do.
+        bool asURL = !_content_is_payload && (_sub_gid >= 0 || _not_sub_as_url); // 把 _str 当作 url 处理（下载内容）
         auto content = _str.trimmed();
         auto group = Configs::dataManager->groupsRepo->GetGroup(_sub_gid);
         if (group != nullptr && group->archive) return;

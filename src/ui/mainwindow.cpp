@@ -1301,6 +1301,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     ui->data_view->setStyleSheet("background: transparent; border: none;");
 
+    // Watch the link regardless of autopilot: a measurement taken before an outage is just as
+    // misleading in manual mode. Armed before autopilot_start so the first transition cannot
+    // race the autopilot latches it also clears.
+    arm_network_watch();
+
     // Unattended managed mode. Runs last so every UI element and timer it touches exists.
     autopilot_start();
 }

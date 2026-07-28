@@ -3,12 +3,16 @@
 #include "include/ui/mainwindow_interface.h"
 
 #include <QClipboard>
+#include <QFile>
+#include <QFileDialog>
 #include <QHash>
+#include <QRegularExpression>
 #include <QStringListModel>
 #include <QCompleter>
 #include <QTimer>
 #include <QAbstractItemView>
 
+#include "include/configs/sub/GroupUpdater.hpp"
 #include "include/database/GroupsRepo.h"
 #include "include/database/ProfilesRepo.h"
 
@@ -171,6 +175,38 @@ DialogEditGroup::DialogEditGroup(const std::shared_ptr<Configs::Group> &ent, QWi
         }
         QApplication::clipboard()->setText(links.join("\n"));
         MessageBoxInfo(software_name, tr("Copied"));
+    });
+
+    connect(ui->export_bundle, &QPushButton::clicked, this, [=,this] {
+        QString error;
+        const auto bundle = Subscription::ExportGroupBundle(ent->id, &error);
+        if (bundle.isEmpty()) {
+            MessageBoxWarning(software_name, error.isEmpty() ? tr("Export failed.") : error);
+            return;
+        }
+
+        // Sanitise the name: it reaches the user as a filename and groups are named freely.
+        QString suggested = ent->name;
+        suggested.replace(QRegularExpression(R"([\\/:*?"<>|])"), "_");
+        if (suggested.trimmed().isEmpty()) suggested = "group";
+
+        auto path = QFileDialog::getSaveFileName(this, tr("Export group to file"),
+                                                 suggested + ".throne-group.json",
+                                                 tr("Throne group bundle (*.json)"));
+        if (path.isEmpty()) return;
+
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            MessageBoxWarning(software_name, tr("Could not write %1").arg(path));
+            return;
+        }
+        const bool ok = file.write(bundle) == bundle.size();
+        file.close();
+        if (!ok) {
+            MessageBoxWarning(software_name, tr("Could not write %1").arg(path));
+            return;
+        }
+        MessageBoxInfo(software_name, tr("Exported to %1").arg(path));
     });
 
     ui->name->setFocus();

@@ -50,6 +50,9 @@ namespace {
     constexpr qint64 kLatchDeadlineMs = 15 * 60 * 1000;
     // How long a freshly launched core gets to connect before the watchdog restarts it.
     constexpr qint64 kCoreBootGraceMs = 15 * 1000;
+    // A flapping link (Wi-Fi roaming, a VPN adapter settling) emits several Online edges in a
+    // row; without this every one of them would queue another whole-group latency test.
+    constexpr qint64 kReconnectRetestMinMs = 60 * 1000;
 
     bool isConnectableProfile(const std::shared_ptr<Configs::Profile>& ent) {
         if (ent == nullptr || ent->outbound == nullptr || ent->outbound->invalid) return false;
@@ -864,38 +867,8 @@ void MainWindow::autopilot_arm_timers() {
     autopilotBackoffSecs = watchdogSecs;
     autopilotWatchdog->start(watchdogSecs * 1000);
 
-    // React to the machine coming back rather than waiting out the timer. Resume from sleep,
-    // a Wi-Fi change and a cable being plugged back in all surface here, which is the
-    // difference between reconnecting in a second and being offline for a whole interval.
-    static bool networkWatchArmed = false;
-    if (!networkWatchArmed && QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
-        if (auto* info = QNetworkInformation::instance()) {
-            networkWatchArmed = true;
-            connect(info, &QNetworkInformation::reachabilityChanged, this,
-                    [this](QNetworkInformation::Reachability reachability) {
-                        if (!Configs::dataManager->settingsRepo->autopilot_enabled) return;
-                        if (reachability != QNetworkInformation::Reachability::Online) return;
-                        MW_show_log("[Autopilot] " + tr("Network came back - checking the connection now."));
-                        autopilotOfflineLatched.store(false);
-                        // Servers "tried" while the machine had no network were never really
-                        // given a chance. Ask the tick to reset the set rather than touching
-                        // it here - it is owned by the tick worker, which may be mid-run.
-                        autopilotResetTriedIds.store(true);
-                        autopilotHealthFailures.store(0);
-                        autopilot_reschedule_watchdog(false); // drop any backoff, react immediately
-                        autopilot_tick();
-                        // A refresh attempted while offline achieved nothing, and the next
-                        // scheduled one is up to 30 minutes away. Redo it now.
-                        if (!autopilotSubscriptionsRefreshed.load() && !UI_update_all_groups_IsRunning()) {
-                            MW_show_log("[Autopilot] " + tr("Retrying the subscription refresh that failed while offline."));
-                            UI_update_all_groups(false, [this] {
-                                autopilotSubscriptionsRefreshed.store(true);
-                                runOnUiThread([this] { autopilot_bootstrap(); });
-                            });
-                        }
-                    });
-        }
-    }
+    // The reachability watch that used to live here is now armed from the constructor by
+    // arm_network_watch(), so it also works with autopilot off.
 
     if (autopilotAppUpdate == nullptr) {
         autopilotAppUpdate = new QTimer(this);
@@ -911,6 +884,96 @@ void MainWindow::autopilot_arm_timers() {
         setTimeout([this] { runOnNewThread([this] { CheckUpdate(true); }); }, this, kFirstAppUpdateDelayMs);
         MW_show_log("[Autopilot] " + tr("Checking for application updates every %1 min.").arg(mins));
     }
+}
+
+bool MainWindow::retest_group_latency(const QString& reason) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 previous = reachabilityRetestMs.load();
+    if (previous != 0 && now - previous < kReconnectRetestMinMs) return false;
+
+    // Prefer the running profile's group, then the visible one - same rule the periodic speed
+    // test uses, so both refresh the same set and cannot disagree about what is current.
+    std::shared_ptr<Configs::Group> group;
+    if (running != nullptr) group = Configs::dataManager->groupsRepo->GetGroup(running->gid);
+    if (group == nullptr) group = Configs::dataManager->groupsRepo->CurrentGroup();
+    if (group == nullptr || group->archive) return false;
+
+    // The auto-switch set is the one the ranking actually reads; when the user never picked
+    // any, everything in the group is fair game.
+    auto profileIDs = group->AutoSwitchProfiles();
+    if (profileIDs.isEmpty()) profileIDs = group->Profiles();
+    if (profileIDs.isEmpty()) return false;
+
+    reachabilityRetestMs.store(now);
+    MW_show_log(tr("%1 - re-measuring latency for group: %2").arg(reason, group->name));
+    // Latency only: a bandwidth test would saturate a link the user just got back.
+    urltest_current_group(profileIDs, true);
+    return true;
+}
+
+void MainWindow::arm_network_watch() {
+    if (!QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
+        MW_show_log("[Warn] " + tr("No network reachability backend; outages will only be noticed by polling."));
+        return;
+    }
+    auto* info = QNetworkInformation::instance();
+    if (info == nullptr) return;
+
+    // Seed from the current state so a machine that starts up offline is not treated as online
+    // until the first transition.
+    const auto initial = info->reachability();
+    networkOffline.store(initial != QNetworkInformation::Reachability::Online &&
+                         initial != QNetworkInformation::Reachability::Unknown);
+
+    // Resume from sleep, a Wi-Fi change and a cable being plugged back in all surface here,
+    // which is the difference between reacting in a second and waiting out a whole interval.
+    connect(info, &QNetworkInformation::reachabilityChanged, this,
+            [this](QNetworkInformation::Reachability reachability) {
+                // Unknown means the backend cannot tell, not that the machine is offline.
+                // Latching on it would freeze every periodic measurement indefinitely.
+                if (reachability == QNetworkInformation::Reachability::Unknown) return;
+
+                const bool online = reachability == QNetworkInformation::Reachability::Online;
+                if (!online) {
+                    if (!networkOffline.exchange(true)) {
+                        MW_show_log(tr("Network went down - periodic tests are paused so the last known results survive."));
+                        // The watchdog polls for this; telling it now saves up to a full interval
+                        // of de-ranking servers that are perfectly fine.
+                        if (Configs::dataManager->settingsRepo->autopilot_enabled) {
+                            autopilotOfflineLatched.store(true);
+                        }
+                    }
+                    return;
+                }
+
+                networkOffline.store(false);
+
+                // Unconditional: after an outage every reading in the table predates it, and
+                // nothing in the schema records when a measurement was taken, so the only way
+                // not to present stale numbers as current is to replace them.
+                retest_group_latency(tr("Network is back"));
+
+                if (!Configs::dataManager->settingsRepo->autopilot_enabled) return;
+
+                MW_show_log("[Autopilot] " + tr("Network came back - checking the connection now."));
+                autopilotOfflineLatched.store(false);
+                // Servers "tried" while the machine had no network were never really given a
+                // chance. Ask the tick to reset the set rather than touching it here - it is
+                // owned by the tick worker, which may be mid-run.
+                autopilotResetTriedIds.store(true);
+                autopilotHealthFailures.store(0);
+                autopilot_reschedule_watchdog(false); // drop any backoff, react immediately
+                autopilot_tick();
+                // A refresh attempted while offline achieved nothing, and the next scheduled
+                // one is up to 30 minutes away. Redo it now.
+                if (!autopilotSubscriptionsRefreshed.load() && !UI_update_all_groups_IsRunning()) {
+                    MW_show_log("[Autopilot] " + tr("Retrying the subscription refresh that failed while offline."));
+                    UI_update_all_groups(false, [this] {
+                        autopilotSubscriptionsRefreshed.store(true);
+                        runOnUiThread([this] { autopilot_bootstrap(); });
+                    });
+                }
+            });
 }
 
 void MainWindow::autopilot_start() {

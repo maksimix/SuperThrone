@@ -46,6 +46,19 @@
        </property>
       </widget>
      </item>
+     <item>
+      <widget class="QPushButton" name="import_bundle">
+       <property name="focusPolicy">
+        <enum>Qt::NoFocus</enum>
+       </property>
+       <property name="toolTip">
+        <string>Applies a group file exported from another machine. Matches the existing group by subscription url, then by name, and creates one if neither matches.</string>
+       </property>
+       <property name="text">
+        <string>Import group from file...</string>
+       </property>
+      </widget>
+     </item>
     </layout>
    </item>
   </layout>

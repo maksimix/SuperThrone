@@ -11,6 +11,7 @@
 #include <QMessageBox>
 #include <QDateTime>
 #include <QJsonDocument>
+#include <QSemaphore>
 
 #include "include/configs/generate.h"
 #include "include/database/GroupsRepo.h"
@@ -270,11 +271,12 @@ void MainWindow::runIPTest(const QString& config, const QString& xrayConfig, boo
     }
 }
 
-void MainWindow::urltest_current_group(const QList<int>& profileIDs) {
+void MainWindow::urltest_current_group(const QList<int>& profileIDs, bool silentIfBusy) {
     if (profileIDs.isEmpty()) {
         return;
     }
     if (!speedtestRunning.tryLock()) {
+        if (silentIfBusy) return;
         MessageBoxWarning(software_name, tr("The last url test did not exit completely, please wait. If it persists, please restart the program."));
         return;
     }
@@ -515,21 +517,22 @@ bool MainWindow::speedtest_current_group(const QList<int>& profileIDs, bool test
                 // poller, whose core-side "current result" slot is a single shared value
                 // and would misattribute readings between concurrent tests.
                 speedtestFanout.store(concurrency);
-                QSemaphore slots(concurrency);
+                // Not named "slots": that is a Qt keyword macro and expands to nothing here.
+                QSemaphore testSlots(concurrency);
                 for (const int id : profileIDs) {
                     if (stopSpeedtest.load()) break;
-                    slots.acquire();
+                    testSlots.acquire();
                     if (stopSpeedtest.load()) {
-                        slots.release();
+                        testSlots.release();
                         break;
                     }
-                    speedtestPool->start([=, this, &slots] {
+                    speedtestPool->start([=, this, &testSlots] {
                         speedTestFunc(Configs::dataManager->profilesRepo->GetProfileBatch({id}));
-                        slots.release();
+                        testSlots.release();
                     });
                 }
                 // Reclaiming every permit only succeeds once all workers have released.
-                slots.acquire(concurrency);
+                testSlots.acquire(concurrency);
                 speedtestFanout.store(1);
             }
         } else
@@ -832,12 +835,24 @@ void MainWindow::resetAutoSwitchSpeedMeasurement(const std::shared_ptr<Configs::
     if (ent == nullptr) return;
     ent->dl_speed = "0.00Kbps";
     ent->ul_speed = "0.00Kbps";
+    // Every caller reached here because the profile just failed to serve traffic, so whatever
+    // latency it last measured is no longer true either. 0 renders as "not tested" rather than
+    // advertising a stale "45 ms"; -1 is reserved for a profile a test proved unavailable, and
+    // unlike -1 it does not change the ranking (the zeroed speeds already de-rank it).
+    ent->latency = 0;
     Configs::dataManager->profilesRepo->Save(ent);
     refreshProfileAfterTest(ent->id);
 }
 
 void MainWindow::autoSpeedTestAndSwitch() {
     if (Configs::dataManager->settingsRepo->prepare_exit) return;
+
+    // A group test that runs during an outage writes latency=-1 and "N/A" over every profile,
+    // which zeroes the whole speed ranking; auto-switch then falls back to "first structurally
+    // valid profile" until the next scheduled test, up to an hour later. The connectivity check
+    // is deliberately the active probe further down and not the cheap networkOffline flag:
+    // Windows reports Reachability::Site/Local for some adapter setups (a TUN device among
+    // them), and trusting that here would disable the periodic test for good.
 
     // Prefer the running profile's group; fall back to the visible group so the periodic
     // test still refreshes data when nothing is connected.
@@ -867,8 +882,17 @@ void MainWindow::autoSpeedTestAndSwitch() {
     }
     autopilotTestDeferrals = 0;
 
-    MW_show_log(tr("Auto speed test started for group: %1").arg(group->name));
-    speedtest_current_group(profileIDs, false, [this](bool completed) { if (completed) autoSwitchBySpeed(); }, true);
+    // ProbeDirect blocks for up to 4s per endpoint, so the confirmation has to leave the UI
+    // thread. speedtest_current_group is already called from workers elsewhere (autopilot
+    // bootstrap), so starting it from here is no change in kind.
+    runOnNewThread([this, profileIDs, groupName = group->name] {
+        if (autopilot_offline()) {
+            MW_show_log(tr("Skipping the periodic speed test: no route to the internet."));
+            return;
+        }
+        MW_show_log(tr("Auto speed test started for group: %1").arg(groupName));
+        speedtest_current_group(profileIDs, false, [this](bool completed) { if (completed) autoSwitchBySpeed(); }, true);
+    });
 }
 
 void MainWindow::autoSwitchBySpeed(bool afterBootstrap) {
