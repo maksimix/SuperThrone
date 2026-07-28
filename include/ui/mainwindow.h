@@ -482,9 +482,6 @@ private:
     // Verifies the live tunnel the way a browser would: through the local mixed inbound.
     // Falls back to the core's own test RPC when the inbound is unavailable.
     bool autopilot_tunnel_ok(const std::shared_ptr<Configs::Profile>& ent, QString& error, int& latency);
-    // True when the machine itself has no connectivity, so a failed health check says nothing
-    // about the server and must not cost it its measurement or trigger a switch.
-    bool autopilot_offline() const;
     // Re-arms the watchdog with the current backoff step (reset on success, grows on failure).
     void autopilot_reschedule_watchdog(bool failed);
     std::shared_ptr<Configs::Group> autopilot_group() const;

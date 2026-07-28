@@ -847,12 +847,10 @@ void MainWindow::resetAutoSwitchSpeedMeasurement(const std::shared_ptr<Configs::
 void MainWindow::autoSpeedTestAndSwitch() {
     if (Configs::dataManager->settingsRepo->prepare_exit) return;
 
-    // A group test that runs during an outage writes latency=-1 and "N/A" over every profile,
-    // which zeroes the whole speed ranking; auto-switch then falls back to "first structurally
-    // valid profile" until the next scheduled test, up to an hour later. The connectivity check
-    // is deliberately the active probe further down and not the cheap networkOffline flag:
-    // Windows reports Reachability::Site/Local for some adapter setups (a TUN device among
-    // them), and trusting that here would disable the periodic test for good.
+    // Deliberately NOT gated on connectivity probes: on a selectively jammed network they
+    // fail while the tunnels work, and skipping the test on their verdict froze the ranking
+    // forever. A test that runs during a genuine outage writes -1/"N/A" over the group, which
+    // is the accepted cost - the next successful test rewrites it.
 
     // Prefer the running profile's group; fall back to the visible group so the periodic
     // test still refreshes data when nothing is connected.
@@ -882,17 +880,8 @@ void MainWindow::autoSpeedTestAndSwitch() {
     }
     autopilotTestDeferrals = 0;
 
-    // ProbeDirect blocks for up to 4s per endpoint, so the confirmation has to leave the UI
-    // thread. speedtest_current_group is already called from workers elsewhere (autopilot
-    // bootstrap), so starting it from here is no change in kind.
-    runOnNewThread([this, profileIDs, groupName = group->name] {
-        if (autopilot_offline()) {
-            MW_show_log(tr("Skipping the periodic speed test: no route to the internet."));
-            return;
-        }
-        MW_show_log(tr("Auto speed test started for group: %1").arg(groupName));
-        speedtest_current_group(profileIDs, false, [this](bool completed) { if (completed) autoSwitchBySpeed(); }, true);
-    });
+    MW_show_log(tr("Auto speed test started for group: %1").arg(group->name));
+    speedtest_current_group(profileIDs, false, [this](bool completed) { if (completed) autoSwitchBySpeed(); }, true);
 }
 
 void MainWindow::autoSwitchBySpeed(bool afterBootstrap) {
@@ -1183,12 +1172,9 @@ void MainWindow::profile_start(int _id, bool silent) {
                     MW_show_log("[Autopilot] " + tr("Route profile changed mid-start; aborting this attempt."));
                     break;
                 }
-                // Bandwidth tests and a congested link make health checks lie. Never let a
-                // machine-wide outage de-rank servers that are probably fine.
-                if (Configs::dataManager->settingsRepo->autopilot_enabled && autopilot_offline()) {
-                    MW_show_log("[Autopilot] " + tr("No connectivity; pausing the server walk."));
-                    break;
-                }
+                // No probe veto here: the direct probes read a selectively jammed site as
+                // "offline" around the clock, and pausing the walk on that made automatic
+                // connects impossible while a manual start of the very same server worked.
                 triedIds.insert(currentEnt->id);
                 MW_show_log(">>>>>>>> " + tr("Starting profile %1").arg(currentEnt->outbound->DisplayTypeAndName()));
 

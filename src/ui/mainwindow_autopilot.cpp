@@ -6,6 +6,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 
 #include "include/configs/generate.h"
 #include "include/configs/sub/GroupUpdater.hpp"
@@ -53,6 +54,41 @@ namespace {
     // A flapping link (Wi-Fi roaming, a VPN adapter settling) emits several Online edges in a
     // row; without this every one of them would queue another whole-group latency test.
     constexpr qint64 kReconnectRetestMinMs = 60 * 1000;
+
+    // Diagnostic only - never a decision input. The direct probes used to gate connecting and
+    // failing over, and on a selectively jammed site (Cloudflare/Google dead, domestic alive,
+    // proxies alive) that read as "machine offline" around the clock: the app refused to
+    // connect to servers the user could start by hand. Whether a server works is decided by
+    // actually trying it; this merely writes one line of network context into the log.
+    // ya.ru is in the list exactly for that log line: it tells full outage apart from
+    // selective jamming. Throttled, since callers sit inside a 30-second watchdog.
+    void logDirectNetState() {
+        static std::atomic<qint64> lastMs{0};
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        qint64 prev = lastMs.load();
+        if (now - prev < 60 * 1000) return;
+        if (!lastMs.compare_exchange_strong(prev, now)) return;
+
+        struct Probe { const char* name; const char* url; };
+        static constexpr Probe kProbes[] = {
+            {"cloudflare", "http://cp.cloudflare.com/"},
+            {"gstatic", "http://www.gstatic.com/generate_204"},
+            {"ya.ru", "http://ya.ru/"},
+        };
+        QStringList parts;
+        int okCount = 0;
+        for (const auto& p : kProbes) {
+            const bool ok = NetworkRequestHelper::ProbeDirect(QString::fromLatin1(p.url), 4000);
+            okCount += ok ? 1 : 0;
+            parts << QString::fromLatin1("%1=%2").arg(QLatin1String(p.name), ok ? QLatin1String("OK") : QLatin1String("down"));
+        }
+        const QString verdict = okCount == static_cast<int>(std::size(kProbes))
+                                    ? QObject::tr("direct internet is fine")
+                                : okCount == 0
+                                    ? QObject::tr("no direct internet at all")
+                                    : QObject::tr("selective jamming: partial direct internet");
+        MW_show_log("[Net] " + parts.join(", ") + " - " + verdict);
+    }
 
     bool isConnectableProfile(const std::shared_ptr<Configs::Profile>& ent) {
         if (ent == nullptr || ent->outbound == nullptr || ent->outbound->invalid) return false;
@@ -546,19 +582,6 @@ void MainWindow::autopilot_on_test_result(int profileId) {
     runOnUiThread([=, this] { profile_start(id, true); });
 }
 
-bool MainWindow::autopilot_offline() const {
-    // Independent, well-known endpoints so one being blocked or down does not read as a dead
-    // machine. All probes deliberately bypass every proxy. ya.ru is here for selectively
-    // jammed networks where only domestic (RU) services answer: on such a link Cloudflare and
-    // Google both time out while the machine is perfectly online - and reading that as
-    // "offline" used to block connecting to servers the speed test had just proven working.
-    static const char* kProbes[] = {"http://cp.cloudflare.com/", "http://ya.ru/", "http://www.gstatic.com/generate_204"};
-    for (const char* url : kProbes) {
-        if (NetworkRequestHelper::ProbeDirect(QString::fromLatin1(url), 4000)) return false;
-    }
-    return true;
-}
-
 bool MainWindow::autopilot_tunnel_ok(const std::shared_ptr<Configs::Profile>& ent, QString& error, int& latency) {
     auto url = Configs::dataManager->settingsRepo->test_latency_url.trimmed();
     if (url.isEmpty()) url = "http://cp.cloudflare.com/";
@@ -725,17 +748,10 @@ void MainWindow::autopilot_tick() {
                 release();
                 return;
             }
-            // Same reasoning as in the connected branch: never walk (and de-rank) the whole
-            // group because the machine itself is offline.
-            if (autopilot_offline()) {
-                if (!autopilotOfflineLatched.exchange(true)) {
-                    MW_show_log("[Autopilot] " + tr("No connectivity on this machine - waiting for the network before trying servers."));
-                }
-                autopilot_reschedule_watchdog(true);
-                release();
-                return;
-            }
-            autopilotOfflineLatched.store(false);
+            // Probes deliberately do NOT veto the attempt (see logDirectNetState): refusing to
+            // try left a jammed-site machine permanently disconnected even though starting the
+            // same server by hand worked. Trying is the only honest connectivity test here.
+            logDirectNetState();
 
             // The startup chain has a single call site for the bootstrap and it can return
             // early (route download failed, core still booting). Without this, a launch that
@@ -818,19 +834,12 @@ void MainWindow::autopilot_tick() {
             return;
         }
 
-        // Before blaming the server: is there any internet at all? Without this check a plain
-        // outage looks like every server failing in turn, and the walk below would burn through
-        // the whole group while wiping each one's speed measurement on the way.
-        if (autopilot_offline()) {
-            if (!autopilotOfflineLatched.exchange(true)) {
-                MW_show_log("[Autopilot] " + tr("No connectivity on this machine - waiting for the network, servers are not at fault."));
-            }
-            autopilotHealthFailures.store(0);   // the outage must not count against the server
-            autopilot_reschedule_watchdog(true); // and must not mean hammering every 30 s
-            release();
-            return;
-        }
-        autopilotOfflineLatched.store(false);
+        // The probes used to suppress this failure whenever they saw no direct internet, so a
+        // plain outage would not de-rank innocent servers. On a selectively jammed site they
+        // see "no internet" around the clock, which turned that suppression into "never fail
+        // over from a dead server". Probes only annotate the log now; the failure counts, and
+        // the walk decides by actually trying the next candidates.
+        logDirectNetState();
 
         const int failures = autopilotHealthFailures.fetch_add(1) + 1;
         int allowed = settings->autopilot_health_failures;
