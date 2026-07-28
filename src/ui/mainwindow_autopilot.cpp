@@ -547,9 +547,12 @@ void MainWindow::autopilot_on_test_result(int profileId) {
 }
 
 bool MainWindow::autopilot_offline() const {
-    // Two independent, well-known endpoints so one being blocked or down does not read as a
-    // dead machine. Both probes deliberately bypass every proxy.
-    static const char* kProbes[] = {"http://cp.cloudflare.com/", "http://www.gstatic.com/generate_204"};
+    // Independent, well-known endpoints so one being blocked or down does not read as a dead
+    // machine. All probes deliberately bypass every proxy. ya.ru is here for selectively
+    // jammed networks where only domestic (RU) services answer: on such a link Cloudflare and
+    // Google both time out while the machine is perfectly online - and reading that as
+    // "offline" used to block connecting to servers the speed test had just proven working.
+    static const char* kProbes[] = {"http://cp.cloudflare.com/", "http://ya.ru/", "http://www.gstatic.com/generate_204"};
     for (const char* url : kProbes) {
         if (NetworkRequestHelper::ProbeDirect(QString::fromLatin1(url), 4000)) return false;
     }

@@ -18,6 +18,10 @@ Apple platforms have a very strict security policy and since Throne does not hav
 
 ## Changelog
 
+### 0.1.13 (2026-07-28)
+
+- Fixed: on selectively jammed networks (Cloudflare/Google unreachable directly, domestic services fine) Autopilot found working servers in the speed test but refused to connect - the direct connectivity probes read the machine as offline. The probe list now includes a domestic endpoint (ya.ru), so partial connectivity counts as online and the automatic connect proceeds.
+
 ### 0.1.12 (2026-07-28)
 
 **Offline subscription transfer (group export/import)**
